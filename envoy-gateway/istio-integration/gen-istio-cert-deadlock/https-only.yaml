@@ -1,0 +1,139 @@
+# Every listener on this Gateway needs the istio-certs Secret, and that Secret is only
+# created by a container in this Gateway's own Envoy pod. On a fresh deploy neither can start.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ingress
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg-istio
+  namespace: ingress
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: istio-certs # written by gen-istio-cert
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: envoy-proxy-config
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: envoy-proxy-config
+  namespace: ingress
+spec:
+  backendTLS:
+    clientCertificateRef:
+      kind: Secret
+      name: istio-certs
+      namespace: ingress
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyServiceAccount:
+        name: eg-istio
+      envoyDeployment:
+        pod:
+          volumes:
+            - name: istiod-ca-cert
+              configMap:
+                name: istio-ca-root-cert
+            - name: istio-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: istio-ca
+                      expirationSeconds: 43200
+                      path: istio-token
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  automountServiceAccountToken: true
+                  containers:
+                    - name: gen-istio-cert
+                      image: docker.io/tetrate/gen-istio-cert:v0.7.0
+                      imagePullPolicy: IfNotPresent
+                      args:
+                        - --sa-name=eg-istio
+                        - --sa-namespace=envoy-gateway-system
+                        - --output-secret-ns=ingress
+                        - --output-secret-type=tls # listeners reject the default Opaque type
+                      volumeMounts:
+                        - name: istiod-ca-cert
+                          mountPath: /var/run/secrets/istio
+                        - name: istio-token
+                          mountPath: /var/run/secrets/tokens
+                          readOnly: true
+---
+# Write the certificate Secret next to the Gateway.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gen-istio-cert
+  namespace: ingress
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gen-istio-cert
+  namespace: ingress
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gen-istio-cert
+subjects:
+  - kind: ServiceAccount
+    name: eg-istio
+    namespace: envoy-gateway-system
+---
+# Leader election, in the namespace the Envoy pod runs in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gen-istio-cert
+  namespace: envoy-gateway-system
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gen-istio-cert
+  namespace: envoy-gateway-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gen-istio-cert
+subjects:
+  - kind: ServiceAccount
+    name: eg-istio
+    namespace: envoy-gateway-system
