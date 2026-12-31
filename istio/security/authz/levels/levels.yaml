@@ -1,0 +1,99 @@
+# AuthorizationPolicy at every level (sidecar mode, root namespace: istio-system).
+#
+#   level        namespace        selector   applies to
+#   mesh         root namespace   no         every workload in the mesh
+#   root         root namespace   yes        matching workloads in ALL namespaces
+#   namespace    sidecar          no         every workload in sidecar
+#   workload     sidecar          yes        matching workloads in sidecar
+#
+# A lower level does NOT override a higher one, all matching policies are combined:
+#   1. any DENY policy matches            -> denied
+#   2. no ALLOW policy for the workload   -> allowed
+#   3. any ALLOW policy matches           -> allowed
+#   4. otherwise                          -> denied
+#
+# Usage, see levels-app.yaml for the demo applications (namespaces sidecar and sidecar-other):
+#   kubectl apply -f levels-app.yaml
+#   kubectl apply -f levels.yaml
+#   ./levels-verify.sh
+#
+# Sources are matched by identity, so mTLS is required (sidecar to sidecar uses it by default).
+#
+#   from            request                           expected   decided by
+#   sidecar         GET  httpbin.sidecar/get          200        namespace ALLOW
+#   sidecar         POST httpbin.sidecar/post         200        workload ALLOW
+#   sidecar         POST httpbin.sidecar/anything     403        no ALLOW matches
+#   sidecar         GET  httpbin.sidecar/status/200   403        root DENY wins over namespace ALLOW
+#   sidecar-other   GET  httpbin.sidecar/get          403        no ALLOW matches
+#   sidecar-other   GET  httpbin.sidecar-other/get    403        mesh allow-nothing, no ALLOW there
+#
+# Mesh level: default deny, an ALLOW policy without rules never matches.
+# WARNING: this also blocks the ingress gateway and all other workloads in the mesh
+# until an ALLOW policy is added for them.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: mesh-allow-nothing
+  namespace: istio-system
+spec:
+  action: ALLOW
+---
+# Root namespace with selector: deny /status/* on httpbin in all namespaces.
+# `istioctl validate` warns that an HTTP-only DENY rule blocks all traffic on TCP ports,
+# that's fine here as httpbin only serves HTTP, otherwise set `ports` as well.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: root-httpbin-deny-status
+  namespace: istio-system
+spec:
+  selector:
+    matchLabels:
+      app: httpbin
+  action: DENY
+  rules:
+    - to:
+        - operation:
+            paths:
+              - /status/*
+---
+# Namespace level: allow GET between workloads in sidecar.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: namespace-allow-get
+  namespace: sidecar
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces:
+              - sidecar
+      to:
+        - operation:
+            methods:
+              - GET
+---
+# Workload level: additionally allow curl to POST /post on httpbin in sidecar.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: workload-httpbin-allow-post
+  namespace: sidecar
+spec:
+  selector:
+    matchLabels:
+      app: httpbin
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/sidecar/sa/curl
+      to:
+        - operation:
+            methods:
+              - POST
+            paths:
+              - /post
